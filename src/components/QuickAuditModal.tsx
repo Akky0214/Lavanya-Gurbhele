@@ -79,14 +79,14 @@ export const QuickAuditModal: React.FC<QuickAuditModalProps> = ({
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP error ${res.status}`);
+        setError(errData.error || `Request failed (HTTP ${res.status}). Please try again.`);
+        return;
       }
 
       const data = await res.json();
       setResult(data);
     } catch (err: any) {
-      console.error(err);
-      setError(err.message || 'Failed to calculate quick audit.');
+      setError(err?.message || 'Failed to calculate quick audit.');
     } finally {
       setLoading(false);
     }
@@ -107,7 +107,7 @@ export const QuickAuditModal: React.FC<QuickAuditModalProps> = ({
               <div className="flex items-center gap-2">
                 <h2 className="text-base font-bold text-white">Instant Appliance & Device Audit</h2>
                 <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-amber-950 text-amber-300 border border-amber-800/80">
-                  gemini-3.1-flash-lite • Fast Engine
+                  Gemini Flash Lite • Fast Engine
                 </span>
               </div>
               <p className="text-xs text-slate-400">

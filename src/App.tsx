@@ -28,13 +28,41 @@ import { ComponentsAndCircuitsModal } from './components/ComponentsAndCircuitsMo
 import { evaluateClimateResilience } from './data/climateAlertData';
 
 export default function App() {
-  const [currentSystemId, setCurrentSystemId] = useState<SystemId>('heat_pump');
+  const [currentSystemId, setCurrentSystemId] = useState<SystemId>(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const params = new URLSearchParams(window.location.search);
+        const sys = params.get('system') as SystemId;
+        if (sys && ENERGY_SYSTEMS[sys]) {
+          return sys;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return 'heat_pump';
+  });
   const [visualMode, setVisualMode] = useState<VisualMode>('realistic');
   const [explodedOffset, setExplodedOffset] = useState<number>(0);
   const [sunHour, setSunHour] = useState<number>(12);
   const [isCarbonCalcOpen, setIsCarbonCalcOpen] = useState(false);
   const [isTimeLapsePlaying, setIsTimeLapsePlaying] = useState<boolean>(false);
   const [timeLapseSpeed, setTimeLapseSpeed] = useState<number>(2);
+
+  // Sync currentSystemId to URL query param for deep linking and crawler discovery
+  useEffect(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const url = new URL(window.location.href);
+        if (url.searchParams.get('system') !== currentSystemId) {
+          url.searchParams.set('system', currentSystemId);
+          window.history.replaceState({}, '', url.toString());
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, [currentSystemId]);
 
 
   // Simulation Parameters state

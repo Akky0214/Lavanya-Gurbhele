@@ -264,7 +264,7 @@ export const GeminiCopilotChat: React.FC<GeminiCopilotChatProps> = ({
                 ? 'bg-amber-950 text-amber-300 border border-amber-800/80'
                 : 'text-slate-400 hover:text-white'
             }`}
-            title="Fast lightweight responses (gemini-3.1-flash-lite)"
+            title="Fast lightweight responses (Gemini Flash Lite)"
           >
             ⚡ Fast
           </button>
@@ -275,7 +275,7 @@ export const GeminiCopilotChat: React.FC<GeminiCopilotChatProps> = ({
                 ? 'bg-cyan-950 text-cyan-300 border border-cyan-800/80'
                 : 'text-slate-400 hover:text-white'
             }`}
-            title="Balanced reasoning & physics (gemini-3.8-flash)"
+            title="Balanced reasoning & physics (Gemini 4 Flash)"
           >
             🧠 General
           </button>
@@ -286,7 +286,7 @@ export const GeminiCopilotChat: React.FC<GeminiCopilotChatProps> = ({
                 ? 'bg-purple-950 text-purple-300 border border-purple-800/80'
                 : 'text-slate-400 hover:text-white'
             }`}
-            title="Deep thermodynamic & financial thinking (gemini-4-argon)"
+            title="Deep thermodynamic & financial thinking (Gemini 4 Flash High Thinking)"
           >
             🔬 Deep
           </button>

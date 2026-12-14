@@ -97,6 +97,9 @@ export interface GroundedSearchResult {
   text: string;
   sources: Array<{ title: string; uri: string }>;
   searchQueries: string[];
+  modelUsed?: string;
+  groundingMode?: 'live_web' | 'model_knowledge';
+  note?: string;
 }
 
 export interface DeepDesignResult {

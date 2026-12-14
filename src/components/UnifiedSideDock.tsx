@@ -642,7 +642,7 @@ export const UnifiedSideDock: React.FC<UnifiedSideDockProps> = ({
                         ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50'
                         : 'text-slate-400 hover:text-white'
                     }`}
-                    title="gemini-3.1-flash-lite (Instant responses)"
+                    title="Gemini Flash Lite (Instant responses)"
                   >
                     Lite
                   </button>
@@ -653,9 +653,9 @@ export const UnifiedSideDock: React.FC<UnifiedSideDockProps> = ({
                         ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/50'
                         : 'text-slate-400 hover:text-white'
                     }`}
-                    title="gemini-3.8-flash (General energy tasks)"
+                    title="Gemini 4 Flash (General energy tasks)"
                   >
-                    Flash 3.8
+                    Flash 4
                   </button>
                   <button
                     onClick={() => setModelChoice('complex')}
@@ -664,7 +664,7 @@ export const UnifiedSideDock: React.FC<UnifiedSideDockProps> = ({
                         ? 'bg-purple-500/20 text-purple-300 border border-purple-500/50'
                         : 'text-slate-400 hover:text-white'
                     }`}
-                    title="gemini-4-argon (Complex physics & high-thinking)"
+                    title="Gemini 4 Flash High Thinking (Complex physics)"
                   >
                     Thinking
                   </button>

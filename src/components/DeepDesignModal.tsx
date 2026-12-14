@@ -89,14 +89,14 @@ export const DeepDesignModal: React.FC<DeepDesignModalProps> = ({
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP error ${res.status}`);
+        setError(errData.error || `Request failed (HTTP ${res.status}). Please try again.`);
+        return;
       }
 
       const data = await res.json();
       setResult(data);
     } catch (err: any) {
-      console.error(err);
-      setError(err.message || 'Failed to generate deep engineering design.');
+      setError(err?.message || 'Failed to generate deep engineering design.');
     } finally {
       setLoading(false);
     }
@@ -128,7 +128,7 @@ export const DeepDesignModal: React.FC<DeepDesignModalProps> = ({
               <div className="flex items-center gap-2">
                 <h2 className="text-base font-bold text-white">Deep Energy System Designer & Retrofit PE</h2>
                 <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-purple-950 text-purple-300 border border-purple-800/80">
-                  gemini-4-argon • High Thinking
+                  Gemini 4 Flash • High Thinking
                 </span>
               </div>
               <p className="text-xs text-slate-400">

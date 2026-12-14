@@ -14,6 +14,20 @@ const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json({ limit: '10mb' }));
 
+// Normalize Vercel rewrite URLs (e.g. /api/index?__path=search-grounding -> /api/search-grounding)
+app.use((req, _res, next) => {
+  if (req.url.startsWith('/api/index')) {
+    const parsed = new URL(req.url, 'http://localhost');
+    const pathParam = parsed.searchParams.get('__path');
+    if (pathParam) {
+      parsed.searchParams.delete('__path');
+      const qs = parsed.searchParams.toString();
+      req.url = `/api/${pathParam.replace(/^\/+/, '')}${qs ? `?${qs}` : ''}`;
+    }
+  }
+  next();
+});
+
 // Initialize GoogleGenAI client with required telemetry header
 const apiKey = process.env.GEMINI_API_KEY || '';
 const ai = new GoogleGenAI({
@@ -25,6 +39,133 @@ const ai = new GoogleGenAI({
   },
 });
 
+const GEMINI_FLASH_MODEL = 'gemini-4-hydrogen';
+const GEMINI_LITE_MODEL = 'gemini-3.5-flash-lite';
+
+function parseGeminiError(error: any): { status: number; code: string; message: string } {
+  const rawMessage = typeof error?.message === 'string' ? error.message : String(error || '');
+  let parsedStatus: number | undefined = typeof error?.status === 'number' ? error.status : undefined;
+  let parsedCode = '';
+  let innerMessage = rawMessage;
+
+  try {
+    const jsonStart = rawMessage.indexOf('{');
+    if (jsonStart !== -1) {
+      const parsed = JSON.parse(rawMessage.slice(jsonStart));
+      if (parsed?.error) {
+        parsedStatus = parsed.error.code || parsedStatus;
+        parsedCode = parsed.error.status || '';
+        innerMessage = parsed.error.message || innerMessage;
+      }
+    }
+  } catch {
+    // Keep raw message if not JSON
+  }
+
+  const isRateLimit =
+    parsedStatus === 429 ||
+    parsedCode === 'RESOURCE_EXHAUSTED' ||
+    rawMessage.includes('429') ||
+    rawMessage.includes('RESOURCE_EXHAUSTED') ||
+    rawMessage.toLowerCase().includes('quota');
+
+  if (isRateLimit) {
+    return {
+      status: 429,
+      code: 'RESOURCE_EXHAUSTED',
+      message:
+        'Gemini API quota or rate limit exceeded. Please wait a moment and try again, or select a billing-enabled API key in Settings > Secrets for higher quota.',
+    };
+  }
+
+  const isAuthError =
+    parsedStatus === 401 ||
+    parsedStatus === 403 ||
+    parsedCode === 'PERMISSION_DENIED' ||
+    rawMessage.includes('API_KEY_INVALID') ||
+    rawMessage.includes('PERMISSION_DENIED');
+
+  if (isAuthError) {
+    return {
+      status: parsedStatus === 403 ? 403 : 400,
+      code: 'API_KEY_ERROR',
+      message:
+        'Gemini API authentication failed. Please check or select a valid API key in Settings > Secrets.',
+    };
+  }
+
+  return {
+    status: parsedStatus && parsedStatus >= 400 && parsedStatus < 600 ? parsedStatus : 500,
+    code: parsedCode || 'UPSTREAM_ERROR',
+    message: innerMessage || 'Upstream AI service error. Please try again shortly.',
+  };
+}
+
+function isRetryableGeminiError(error: any): boolean {
+  const raw = typeof error?.message === 'string' ? error.message : String(error || '');
+  return (
+    error?.status === 429 ||
+    error?.status === 503 ||
+    raw.includes('429') ||
+    raw.includes('503') ||
+    raw.includes('RESOURCE_EXHAUSTED') ||
+    raw.includes('UNAVAILABLE')
+  );
+}
+
+async function generateContentWithRetry(
+  params: { model: string; contents: any; config?: any },
+  fallbackModel?: string
+) {
+  if (!process.env.GEMINI_API_KEY) {
+    const missingKeyErr: any = new Error(
+      'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in your deployment Environment Variables (or Settings > Secrets) and redeploy.'
+    );
+    missingKeyErr.status = 503;
+    throw missingKeyErr;
+  }
+
+  const delays = [1000, 2200];
+  let lastError: any;
+
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    try {
+      const response = await ai.models.generateContent(params);
+      return { response, modelUsed: params.model };
+    } catch (err: any) {
+      lastError = err;
+      if (attempt < delays.length && isRetryableGeminiError(err)) {
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+        continue;
+      }
+      break;
+    }
+  }
+
+  if (fallbackModel && fallbackModel !== params.model) {
+    try {
+      const fallbackConfig = params.config ? { ...params.config } : undefined;
+      if (fallbackModel === GEMINI_LITE_MODEL && fallbackConfig?.thinkingConfig) {
+        delete fallbackConfig.thinkingConfig;
+      }
+      const response = await ai.models.generateContent({
+        model: fallbackModel,
+        contents: params.contents,
+        config: fallbackConfig,
+      });
+      return { response, modelUsed: fallbackModel };
+    } catch (fallbackErr: any) {
+      // Preserve primary rate-limit/auth error if fallback also failed
+      if (isRetryableGeminiError(lastError)) {
+        throw lastError;
+      }
+      throw fallbackErr;
+    }
+  }
+
+  throw lastError;
+}
+
 // Health check endpoint
 app.get('/api/health', (_req, res) => {
   res.json({
@@ -34,7 +175,7 @@ app.get('/api/health', (_req, res) => {
   });
 });
 
-// Search Grounding endpoint using gemini-3.8-flash + googleSearch
+// Search Grounding endpoint using gemini-4-hydrogen + googleSearch (with graceful fallback to direct Gemini 4 Flash when Search Grounding quota is unavailable)
 app.post('/api/search-grounding', async (req, res) => {
   try {
     const { query, category = 'rebates' } = req.body;
@@ -42,8 +183,16 @@ app.post('/api/search-grounding', async (req, res) => {
       return res.status(400).json({ error: 'Query is required' });
     }
 
+    if (!process.env.GEMINI_API_KEY) {
+      return res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured on the server. Add GEMINI_API_KEY in your deployment Environment Variables (or Settings > Secrets) and redeploy.',
+        code: 'MISSING_API_KEY',
+      });
+    }
+
     const systemPrompt = `You are a certified Energy Efficiency and Renewable Systems Engineer and Sustainability Policy Specialist.
-Your task is to provide up-to-date, accurate, grounded information about real-world energy standards, incentives, technologies, equipment ratings (COP, SEER2, HSPF2, U-factor, solar inverter efficiencies), and regional tariffs using Google Search.
+Your task is to provide up-to-date, accurate, grounded information about real-world energy standards, incentives, technologies, equipment ratings (COP, SEER2, HSPF2, U-factor, solar inverter efficiencies), and regional tariffs.
 Format your answer with clear sections:
 1. Executive Summary & Key Figures
 2. Relevant Policies, Tax Credits & Utility Rebates (e.g. IRA, 25C, 179D, regional programs)
@@ -51,14 +200,45 @@ Format your answer with clear sections:
 4. Implementation Recommendations.
 Always prioritize verified data.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents: `${query} (Category: ${category})`,
-      config: {
-        systemInstruction: systemPrompt,
-        tools: [{ googleSearch: {} }],
-      },
-    });
+    let response: any;
+    let modelUsed = GEMINI_FLASH_MODEL;
+    let groundingMode: 'live_web' | 'model_knowledge' = 'live_web';
+    let note: string | undefined;
+
+    try {
+      response = await ai.models.generateContent({
+        model: GEMINI_FLASH_MODEL,
+        contents: `${query} (Category: ${category})`,
+        config: {
+          systemInstruction: systemPrompt,
+          tools: [{ googleSearch: {} }],
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        },
+      });
+    } catch (searchErr: any) {
+      const parsedSearchErr = parseGeminiError(searchErr);
+      // If Google Search grounding tool hits free-tier quota (429), fall back to live Gemini 4 Flash synthesis without the search tool
+      if (parsedSearchErr.status === 429 || parsedSearchErr.status === 400) {
+        const directResult = await generateContentWithRetry(
+          {
+            model: GEMINI_FLASH_MODEL,
+            contents: `${query} (Category: ${category})`,
+            config: {
+              systemInstruction: systemPrompt,
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          },
+          GEMINI_LITE_MODEL
+        );
+        response = directResult.response;
+        modelUsed = directResult.modelUsed;
+        groundingMode = 'model_knowledge';
+        note =
+          'Live Google Search web grounding is unavailable on the current API quota tier. Showing synthesized analysis from Gemini 4 Flash (add a billing-enabled key in Settings > Secrets for live web citations).';
+      } else {
+        throw searchErr;
+      }
+    }
 
     const candidate = response.candidates?.[0];
     const groundingChunks = candidate?.groundingMetadata?.groundingChunks || [];
@@ -73,11 +253,16 @@ Always prioritize verified data.`;
       text: response.text || '',
       sources: webSources,
       searchQueries: candidate?.groundingMetadata?.webSearchQueries || [],
+      modelUsed,
+      groundingMode,
+      note,
     });
   } catch (error: any) {
-    console.error('Error in search-grounding:', error);
-    res.status(500).json({
-      error: error.message || 'Failed to perform grounded energy search',
+    const formatted = parseGeminiError(error);
+    console.warn(`search-grounding failed (${formatted.status}):`, formatted.message);
+    res.status(formatted.status).json({
+      error: formatted.message,
+      code: formatted.code,
     });
   }
 });
@@ -202,13 +387,29 @@ Return ONLY a valid JSON object wrapped in \`\`\`json ... \`\`\` with this exact
   "peakCarbonWindow": "Worst hours when highest carbon peaker plants run"
 }`;
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: prompt,
-        config: {
-          tools: [{ googleSearch: {} }],
-        },
-      });
+      let response: any;
+      try {
+        response = await ai.models.generateContent({
+          model: GEMINI_FLASH_MODEL,
+          contents: prompt,
+          config: {
+            tools: [{ googleSearch: {} }],
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+      } catch {
+        const directResult = await generateContentWithRetry(
+          {
+            model: GEMINI_FLASH_MODEL,
+            contents: prompt,
+            config: {
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            },
+          },
+          GEMINI_LITE_MODEL
+        );
+        response = directResult.response;
+      }
 
       const text = response.text || '';
       const jsonMatch = text.match(/```json\s*([\s\S]*?)\s*```/) || text.match(/{[\s\S]*}/);
@@ -276,10 +477,9 @@ Provide a rigorous technical engineering specification with:
 
 Format cleanly in markdown with tables and clear section headers.`;
 
-    // We attempt gemini-4-argon with ThinkingLevel.HIGH
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-argon',
+    const { response, modelUsed } = await generateContentWithRetry(
+      {
+        model: GEMINI_FLASH_MODEL,
         contents: prompt,
         config: {
           systemInstruction:
@@ -288,41 +488,25 @@ Format cleanly in markdown with tables and clear section headers.`;
             thinkingLevel: ThinkingLevel.HIGH,
           },
         },
-      });
+      },
+      GEMINI_LITE_MODEL
+    );
 
-      return res.json({
-        modelUsed: 'gemini-4-argon (High Thinking)',
-        text: response.text || '',
-      });
-    } catch (argonErr: any) {
-      console.warn('gemini-4-argon request failed, falling back to gemini-3.8-flash:', argonErr.message);
-      // Fallback to gemini-3.8-flash for high reasoning resilience
-      const fallbackResponse = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are a Lead Energy Systems Architect and Professional Mechanical Engineer (PE) specializing in building decarbonization, HVAC thermodynamics, solar-plus-storage microgrids, and net-zero engineering.',
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.HIGH,
-          },
-        },
-      });
-
-      return res.json({
-        modelUsed: 'gemini-3.8-flash (High Thinking Fallback)',
-        text: fallbackResponse.text || '',
-      });
-    }
+    return res.json({
+      modelUsed: `${modelUsed} (High Thinking)`,
+      text: response.text || '',
+    });
   } catch (error: any) {
-    console.error('Error in deep-design-thinking:', error);
-    res.status(500).json({
-      error: error.message || 'Failed to generate deep energy design',
+    const formatted = parseGeminiError(error);
+    console.warn(`deep-design-thinking failed (${formatted.status}):`, formatted.message);
+    res.status(formatted.status).json({
+      error: formatted.message,
+      code: formatted.code,
     });
   }
 });
 
-// Quick Energy Audit and Tip Generator using gemini-3.1-flash-lite (fast inference)
+// Quick Energy Audit and Tip Generator using gemini-3.5-flash-lite (fast inference)
 app.post('/api/quick-energy-audit', async (req, res) => {
   try {
     const { deviceType, currentPowerWatts, hoursPerDay, utilityRatePerKWh = 0.16, replacementTier } = req.body;
@@ -341,22 +525,27 @@ Calculate:
 5. 3 specific operational tips to further cut consumption immediately.
 Keep it punchy, quantitative, and formatted with bullet points.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.1-flash-lite',
-      contents: prompt,
-      config: {
-        systemInstruction: 'You are an ultra-fast energy efficiency auditor. Deliver concise, numbers-focused savings assessments.',
+    const { response, modelUsed } = await generateContentWithRetry(
+      {
+        model: GEMINI_LITE_MODEL,
+        contents: prompt,
+        config: {
+          systemInstruction: 'You are an ultra-fast energy efficiency auditor. Deliver concise, numbers-focused savings assessments.',
+        },
       },
-    });
+      GEMINI_FLASH_MODEL
+    );
 
     res.json({
       text: response.text || '',
-      modelUsed: 'gemini-3.1-flash-lite',
+      modelUsed,
     });
   } catch (error: any) {
-    console.error('Error in quick-energy-audit:', error);
-    res.status(500).json({
-      error: error.message || 'Failed to run quick energy audit',
+    const formatted = parseGeminiError(error);
+    console.warn(`quick-energy-audit failed (${formatted.status}):`, formatted.message);
+    res.status(formatted.status).json({
+      error: formatted.message,
+      code: formatted.code,
     });
   }
 });
@@ -433,21 +622,26 @@ Return JSON format:
   "nextMilestones": [string, string, string]
 }`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents: userPrompt,
-      config: {
-        systemInstruction: systemPrompt,
-        responseMimeType: 'application/json',
+    const { response } = await generateContentWithRetry(
+      {
+        model: GEMINI_FLASH_MODEL,
+        contents: userPrompt,
+        config: {
+          systemInstruction: systemPrompt,
+          responseMimeType: 'application/json',
+        },
       },
-    });
+      GEMINI_LITE_MODEL
+    );
 
     const parsed = JSON.parse(response.text || '{}');
     res.json(parsed);
   } catch (error: any) {
-    console.error('Error in sustainability-scorecard:', error);
-    res.status(500).json({
-      error: error.message || 'Failed to generate sustainability scorecard',
+    const formatted = parseGeminiError(error);
+    console.warn(`sustainability-scorecard failed (${formatted.status}):`, formatted.message);
+    res.status(formatted.status).json({
+      error: formatted.message,
+      code: formatted.code,
     });
   }
 });
@@ -527,42 +721,48 @@ Calculate realistic metrics for line run distances, COP impact, acoustic dBA at 
       const cleanBase64 = blueprintImage.replace(/^data:image\/[a-z]+;base64,/, '');
       const cleanMime = mimeType.includes('/') ? mimeType : 'image/jpeg';
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                inlineData: {
-                  mimeType: cleanMime,
-                  data: cleanBase64,
+      const { response } = await generateContentWithRetry(
+        {
+          model: GEMINI_FLASH_MODEL,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: cleanMime,
+                    data: cleanBase64,
+                  },
                 },
-              },
-              {
-                text: promptText,
-              },
-            ],
+                {
+                  text: promptText,
+                },
+              ],
+            },
+          ],
+          config: {
+            systemInstruction: systemPrompt,
+            responseMimeType: 'application/json',
           },
-        ],
-        config: {
-          systemInstruction: systemPrompt,
-          responseMimeType: 'application/json',
         },
-      });
+        GEMINI_LITE_MODEL
+      );
 
       const parsed = JSON.parse(response.text || '{}');
       return res.json(parsed);
     } else {
       // Layout specification text analysis
-      const response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents: promptText,
-        config: {
-          systemInstruction: systemPrompt,
-          responseMimeType: 'application/json',
+      const { response } = await generateContentWithRetry(
+        {
+          model: GEMINI_FLASH_MODEL,
+          contents: promptText,
+          config: {
+            systemInstruction: systemPrompt,
+            responseMimeType: 'application/json',
+          },
         },
-      });
+        GEMINI_LITE_MODEL
+      );
 
       const parsed = JSON.parse(response.text || '{}');
       return res.json(parsed);
@@ -739,20 +939,23 @@ ${currentAlerts.map((a: any) => `- [${a.severity}] ${a.title}: ${a.description}`
 
 Evaluate thermodynamic limits (compression ratio, defrost penalties, battery cold temperature derating, or high condensing pressures) and provide specific mitigation retrofits.`;
 
-    const generatePromise = ai.models.generateContent({
-      model: 'gemini-3.8-flash',
-      contents: userPrompt,
-      config: {
-        systemInstruction: systemPrompt,
-        responseMimeType: 'application/json',
+    const generatePromise = generateContentWithRetry(
+      {
+        model: GEMINI_FLASH_MODEL,
+        contents: userPrompt,
+        config: {
+          systemInstruction: systemPrompt,
+          responseMimeType: 'application/json',
+        },
       },
-    });
+      GEMINI_LITE_MODEL
+    );
 
     const timeoutPromise = new Promise((_, reject) =>
       setTimeout(() => reject(new Error('Gemini API response timed out - using calibrated physics fallback')), 25000)
     );
 
-    const response: any = await Promise.race([generatePromise, timeoutPromise]);
+    const { response }: any = await Promise.race([generatePromise, timeoutPromise]);
     const parsed = JSON.parse(response.text || '{}');
     return res.json(parsed);
   } catch (error: any) {
@@ -863,34 +1066,26 @@ The user's UI will detect this and render an interactive one-click button to app
     }));
 
     // Choose target model based on user selection
-    let targetModel = 'gemini-3.8-flash';
-    let config: any = { systemInstruction };
+    let targetModel = GEMINI_FLASH_MODEL;
+    let fallbackModel = GEMINI_LITE_MODEL;
+    const config: any = { systemInstruction };
 
     if (modelChoice === 'fast') {
-      targetModel = 'gemini-3.1-flash-lite';
+      targetModel = GEMINI_LITE_MODEL;
+      fallbackModel = GEMINI_FLASH_MODEL;
     } else if (modelChoice === 'complex') {
-      targetModel = 'gemini-4-argon';
+      targetModel = GEMINI_FLASH_MODEL;
       config.thinkingConfig = { thinkingLevel: ThinkingLevel.HIGH };
     }
 
-    let response;
-    let modelUsed = targetModel;
-
-    try {
-      response = await ai.models.generateContent({
+    const { response, modelUsed } = await generateContentWithRetry(
+      {
         model: targetModel,
         contents,
         config,
-      });
-    } catch (modelErr: any) {
-      console.warn(`Primary model ${targetModel} error, falling back to gemini-3.8-flash:`, modelErr?.message);
-      modelUsed = 'gemini-3.8-flash';
-      response = await ai.models.generateContent({
-        model: 'gemini-3.8-flash',
-        contents,
-        config: { systemInstruction },
-      });
-    }
+      },
+      fallbackModel
+    );
 
     const replyText = response.text || '';
     res.json({
@@ -898,14 +1093,102 @@ The user's UI will detect this and render an interactive one-click button to app
       modelUsed,
     });
   } catch (error: any) {
-    console.error('Error in gemini-chat:', error);
-    res.status(500).json({
-      error: error.message || 'Failed to process chat response',
+    const formatted = parseGeminiError(error);
+    console.warn(`gemini-chat failed (${formatted.status}):`, formatted.message);
+    res.status(formatted.status).json({
+      error: formatted.message,
+      code: formatted.code,
     });
   }
 });
 
-// Vite integration
+// Dynamic XML Sitemap for Search Engine Crawlers & Product Catalog Indexing
+const CATALOG_SYSTEMS = [
+  {
+    id: 'heat_pump',
+    name: 'Advanced Inverter Heat Pump & Thermal Buffer',
+    subtitle: 'Air-to-Water Cold-Climate Inverter with Hydronic TES Buffer',
+    rating: 'COP 4.2 | SEER2 22.5 | HSPF2 11.2',
+  },
+  {
+    id: 'solar_microgrid',
+    name: 'Residential Solar + LiFePO4 Microgrid',
+    subtitle: '8.5 kW Bifacial PV Array with 13.5 kWh LFP Storage & Smart Hybrid Inverter',
+    rating: '8.5 kW DC / 13.5 kWh BESS',
+  },
+  {
+    id: 'smart_building',
+    name: 'Commercial Net-Zero Smart Building',
+    subtitle: 'Multi-Zone Variable Refrigerant Flow & Active Shading Automation',
+    rating: 'LEED Platinum Net-Zero Ready',
+  },
+  {
+    id: 'waste_heat_recovery',
+    name: 'Industrial Organic Rankine Waste Heat Recovery',
+    subtitle: 'Supercritical Flue Gas ORC Power Generator',
+    rating: '125 kW Net Electric Output',
+  },
+];
+
+function escapeXml(unsafe: string): string {
+  return unsafe.replace(/[<>&'"]/g, (c) => {
+    switch (c) {
+      case '<': return '&lt;';
+      case '>': return '&gt;';
+      case '&': return '&amp;';
+      case '\'': return '&apos;';
+      case '"': return '&quot;';
+      default: return c;
+    }
+  });
+}
+
+app.get('/sitemap.xml', (req, res) => {
+  const canonicalBase = 'https://ecotwin-3d.vercel.app';
+  const today = new Date().toISOString().split('T')[0];
+
+  const systemEntries = CATALOG_SYSTEMS.map((sys) => {
+    return `  <url>
+    <loc>${canonicalBase}/?system=${encodeURIComponent(sys.id)}</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.9</priority>
+    <image:image>
+      <image:loc>${canonicalBase}/og-image.svg</image:loc>
+      <image:title>${escapeXml(sys.name)}</image:title>
+      <image:caption>${escapeXml(sys.subtitle)} - ${escapeXml(sys.rating)}</image:caption>
+    </image:image>
+  </url>`;
+  }).join('\n');
+
+  const sitemapXml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">
+  <url>
+    <loc>${canonicalBase}/</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>daily</changefreq>
+    <priority>1.0</priority>
+    <image:image>
+      <image:loc>${canonicalBase}/og-image.svg</image:loc>
+      <image:title>EcoTwin 3D Clean Energy Digital Twin Studio</image:title>
+      <image:caption>Interactive 3D Clean Energy Engineering Simulator with Real-Time Thermodynamics, Microgrids, and Gemini AI</image:caption>
+    </image:image>
+  </url>
+${systemEntries}
+</urlset>`;
+
+  res.header('Content-Type', 'application/xml; charset=utf-8');
+  res.header('Cache-Control', 'public, max-age=3600, s-maxage=86400');
+  res.send(sitemapXml);
+});
+
+// Catch-all JSON 404 for unknown API routes
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'API endpoint not found' });
+});
+
+// Vite integration (only used outside Vercel serverless runtime)
 async function startServer() {
   // Always serve public directory static files (robots.txt, sitemap.xml, verification files)
   app.use(express.static(path.resolve(__dirname, 'public')));
@@ -930,4 +1213,9 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export { app };
+export default app;

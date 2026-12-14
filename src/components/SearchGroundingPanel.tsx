@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Globe,
   Search,
@@ -7,7 +7,7 @@ import {
   Loader2,
   Sparkles,
   CheckCircle2,
-  Bookmark,
+  Info,
 } from 'lucide-react';
 import { GroundedSearchResult } from '../types/energy';
 
@@ -29,6 +29,12 @@ export const SearchGroundingPanel: React.FC<SearchGroundingPanelProps> = ({
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<GroundedSearchResult | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen && initialQuery) {
+      setQuery(initialQuery);
+    }
+  }, [isOpen, initialQuery]);
 
   const sampleQueries = [
     'US IRA 25C & 179D tax deductions for heat pumps & building efficiency',
@@ -53,14 +59,19 @@ export const SearchGroundingPanel: React.FC<SearchGroundingPanelProps> = ({
 
       if (!res.ok) {
         const errData = await res.json().catch(() => ({}));
-        throw new Error(errData.error || `HTTP error ${res.status}`);
+        setError(
+          errData.error ||
+            (res.status === 429
+              ? 'API quota or rate limit reached. Please wait a moment and retry, or select a billing-enabled API key in Settings > Secrets.'
+              : `Request failed (HTTP ${res.status}). Please try again.`)
+        );
+        return;
       }
 
       const data = await res.json();
       setResult(data);
     } catch (err: any) {
-      console.error(err);
-      setError(err.message || 'Failed to fetch search-grounded data.');
+      setError(err?.message || 'Unable to connect to the search service. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -81,7 +92,7 @@ export const SearchGroundingPanel: React.FC<SearchGroundingPanelProps> = ({
               <div className="flex items-center gap-2">
                 <h2 className="text-base font-bold text-white">Google Search Grounding</h2>
                 <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full bg-cyan-950 text-cyan-300 border border-cyan-800/80">
-                  gemini-3.8-flash
+                  Gemini 4 Flash
                 </span>
               </div>
               <p className="text-xs text-slate-400">
@@ -149,14 +160,23 @@ export const SearchGroundingPanel: React.FC<SearchGroundingPanelProps> = ({
           {loading && (
             <div className="flex flex-col items-center justify-center py-12 text-slate-400 space-y-3">
               <Loader2 className="w-8 h-8 animate-spin text-cyan-400" />
-              <p className="text-xs">Searching live web with Google Search & synthesizing with Gemini 3.8 Flash...</p>
+              <p className="text-xs">Searching live web with Google Search & synthesizing with Gemini 4 Flash...</p>
             </div>
           )}
 
           {error && (
-            <div className="p-4 rounded-xl bg-red-950/50 border border-red-800 text-red-200 text-xs">
-              <p className="font-semibold mb-1">Search Error</p>
-              <p>{error}</p>
+            <div className="p-4 rounded-xl bg-red-950/50 border border-red-800 text-red-200 text-xs flex items-start justify-between gap-3">
+              <div>
+                <p className="font-semibold mb-1">Search Unavailable</p>
+                <p className="leading-relaxed text-red-200/90">{error}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleSearch()}
+                className="shrink-0 px-3 py-1.5 rounded-lg bg-red-900/70 hover:bg-red-800 text-red-100 font-semibold transition-colors cursor-pointer"
+              >
+                Retry
+              </button>
             </div>
           )}
 
@@ -183,6 +203,14 @@ export const SearchGroundingPanel: React.FC<SearchGroundingPanelProps> = ({
                       </a>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {/* Fallback Mode Notice when Search Grounding tool quota is unavailable */}
+              {result.groundingMode === 'model_knowledge' && result.note && (
+                <div className="p-3 rounded-xl bg-amber-950/35 border border-amber-800/50 flex items-start gap-2.5 text-amber-200/90 text-[11px] leading-relaxed">
+                  <Info className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>{result.note}</span>
                 </div>
               )}
 
